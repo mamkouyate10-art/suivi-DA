@@ -396,41 +396,16 @@
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-// Hors de Claude.ai, window.storage n'existe pas : on simule la même API avec localStorage
-// pour que le fichier reste pleinement fonctionnel une fois hébergé de façon autonome.
-if(!window.storage){
-  const LS_PREFIX = 'suivi_da_bid100mw::';
-  window.storage = {
-    async get(key, shared){
-      const raw = localStorage.getItem(LS_PREFIX+key);
-      if(raw===null) throw new Error('key not found');
-      return { key, value: raw, shared: !!shared };
-    },
-    async set(key, value, shared){
-      localStorage.setItem(LS_PREFIX+key, value);
-      return { key, value, shared: !!shared };
-    },
-    async delete(key, shared){
-      localStorage.removeItem(LS_PREFIX+key);
-      return { key, deleted:true, shared: !!shared };
-    },
-    async list(prefix, shared){
-      const keys = [];
-      for(let i=0;i<localStorage.length;i++){
-        const k = localStorage.key(i);
-        if(k && k.startsWith(LS_PREFIX+(prefix||''))) keys.push(k.slice(LS_PREFIX.length));
-      }
-      return { keys, prefix, shared: !!shared };
-    }
-  };
-}
-
 /* ---------------- Supabase (source de données partagée) ---------------- */
-const SUPABASE_URL = 'https://qckssifoefdpqkejbdxa.supabase.co';       // Project Settings > API > Project URL
-const SUPABASE_ANON_KEY = 'sb_publishable_1UmxjYTYBPZkD-rqgccXpQ_-XNxecUB'; // Project Settings > API > anon public key
+const SUPABASE_URL = 'https://qckssifoefdpqkejbdxa.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_1UmxjYTYBPZkD-rqgccXpQ_-XNxecUB';
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 const DB_FIELD = { dapproNum:'dappro_num', bonCommande:'bon_commande', cotation:'cotation' };
+const ATTACH_BUCKET = 'da-attachments';
+const TODAY_ISO = '2026-07-09';
+const TODAY = new Date(TODAY_ISO);
+const MAX_ATTACH_BYTES = 3.5 * 1024 * 1024; // marge sous la limite Storage
 
 function fromDb(r){
   return {
@@ -445,43 +420,31 @@ function fromDb(r){
     bonCommande: r.bon_commande,
     statusOverride: r.status_override,
     manual: !!r.is_manual,
+    attachmentPath: r.attachment_path || null,
+    attachmentName: r.attachment_name || null,
   };
 }
 
-let rows = [];          // lignes brutes issues de Supabase (source de vérité partagée entre appareils)
-let attachments = {};   // { [id]: { name, dataUrl } } — pièces jointes, gardées localement (disque du PC)
-let DATA = [];          // tableau final calculé, reconstruit par rebuildData()
+let rows = [];   // lignes issues de Supabase (source de vérité partagée entre appareils)
+let DATA = [];   // tableau final calculé, reconstruit par rebuildData()
 
 async function loadRows(){
-  const { data, error } = await sb.from('da_requests').select('*').order('id');
+  const { data, error } = await sb.from('da_requests').select('*').order('year').order('da_date', { nullsFirst:false });
   if(error){
     console.error(error);
-    alert("Impossible de charger les données depuis Supabase.\n\nVérifiez SUPABASE_URL / SUPABASE_ANON_KEY en haut du script, et que le script SQL a bien été exécuté dans votre projet.\n\nDétail : " + error.message);
+    alert("Impossible de charger les données depuis Supabase.\n\nDétail : " + error.message);
     rows = [];
     return;
   }
   rows = data.map(fromDb);
 }
 
-/* ---------------- pièces jointes : stockage local uniquement (window.storage / localStorage) ---------------- */
-async function loadAttachmentsFromLocal(){
-  try{
-    const list = await window.storage.list('da_attachment:', false);
-    const keys = (list && list.keys) || [];
-    for(const key of keys){
-      try{
-        const r = await window.storage.get(key, false);
-        if(r){ attachments[key.replace('da_attachment:','')] = JSON.parse(r.value); }
-      } catch(e){ /* pièce jointe illisible, on ignore */ }
-    }
-  } catch(e){ /* rien de stocké localement pour l'instant */ }
-}
-async function saveAttachment(id, value){
-  try{ await window.storage.set('da_attachment:'+id, JSON.stringify(value), false); return true; }
-  catch(e){ console.error('Sauvegarde locale de la pièce jointe impossible', e); return false; }
-}
-async function deleteAttachmentStorage(id){
-  try{ await window.storage.delete('da_attachment:'+id, false); } catch(e){ /* ignore */ }
+function attachmentFromPath(path, name){
+  if(!path) return null;
+  const { data } = sb.storage.from(ATTACH_BUCKET).getPublicUrl(path);
+  const ext = (name||'').split('.').pop().toLowerCase();
+  const isImage = ['png','jpg','jpeg','gif','webp','heic','bmp'].includes(ext);
+  return { name: name || path, url: data.publicUrl, isImage };
 }
 
 function computeDerived(raw){
@@ -514,9 +477,8 @@ function computeDerived(raw){
 }
 
 function rebuildData(){
-  DATA = rows.map(raw=>computeDerived(raw)).map(r=>({ ...r, attachment: attachments[r.id] || null }));
+  DATA = rows.map(raw=>computeDerived(raw)).map(r=>({ ...r, attachment: attachmentFromPath(r.attachmentPath, r.attachmentName) }));
 }
-
 
 const state = { year:'all', status:'all', q:'', sort:{key:'ageDays', dir:'desc'} };
 const yearsPresent = ['2026','2025','2024','2023'];
@@ -722,7 +684,6 @@ function startStatusEdit(id){
 
 /* ---------------- pièce jointe (copie de la DA) ---------------- */
 let pendingAttachId = null;
-const MAX_ATTACH_BYTES = 3.5 * 1024 * 1024; // marge sous la limite de 5 Mo du storage (base64 ~ +33%)
 
 function attachCellHtml(r){
   if(r.attachment){
@@ -745,26 +706,34 @@ document.getElementById('fileInput').addEventListener('change', async (e)=>{
     alert('Ce fichier est trop volumineux (max ~3 Mo). Essayez une version compressée.');
     return;
   }
-  const dataUrl = await new Promise((resolve, reject)=>{
-    const reader = new FileReader();
-    reader.onload = ()=>resolve(reader.result);
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
-  });
-  const value = { name: file.name, dataUrl, isImage: file.type.startsWith('image/') };
-  const ok = await saveAttachment(pendingAttachId, value);
-  if(!ok){
-    alert("Impossible d'enregistrer cette pièce jointe (fichier peut-être trop volumineux).");
+  const path = `${pendingAttachId}/${Date.now()}_${file.name.replace(/[^a-zA-Z0-9._-]/g,'_')}`;
+  const { error: uploadError } = await sb.storage.from(ATTACH_BUCKET).upload(path, file, { upsert:true });
+  if(uploadError){
+    alert("Échec de l'envoi du fichier : " + uploadError.message);
     return;
   }
-  attachments[pendingAttachId] = value;
+  const { error: updateError } = await sb.from('da_requests')
+    .update({ attachment_path: path, attachment_name: file.name })
+    .eq('id', pendingAttachId);
+  if(updateError){
+    alert("Fichier envoyé mais échec de l'enregistrement du lien : " + updateError.message);
+    return;
+  }
+  const r = rows.find(r=>r.id===pendingAttachId);
+  if(r){ r.attachmentPath = path; r.attachmentName = file.name; }
   rebuildData();
   renderAll();
 });
 
 async function removeAttachment(id){
-  delete attachments[id];
-  await deleteAttachmentStorage(id);
+  const r = rows.find(r=>r.id===id);
+  if(!r) return;
+  if(r.attachmentPath){
+    await sb.storage.from(ATTACH_BUCKET).remove([r.attachmentPath]);
+  }
+  const { error } = await sb.from('da_requests').update({ attachment_path:null, attachment_name:null }).eq('id', id);
+  if(error){ alert("Échec de la suppression : " + error.message); return; }
+  r.attachmentPath = null; r.attachmentName = null;
   rebuildData();
   renderAll();
 }
@@ -772,14 +741,14 @@ async function removeAttachment(id){
 function openLightbox(id){
   const row = DATA.find(r=>r.id===id);
   if(!row || !row.attachment) return;
+  if(!row.attachment.isImage){
+    window.open(row.attachment.url, '_blank');
+    return;
+  }
   document.getElementById('lightboxTitle').textContent = `${row.description} — ${row.attachment.name}`;
   const img = document.getElementById('lightboxImg');
-  if(row.attachment.isImage){
-    img.src = row.attachment.dataUrl;
-    img.style.display = 'block';
-  } else {
-    img.style.display = 'none';
-  }
+  img.src = row.attachment.url;
+  img.style.display = 'block';
   document.getElementById('lightbox').classList.add('is-open');
 }
 document.getElementById('lightboxClose').addEventListener('click', ()=> document.getElementById('lightbox').classList.remove('is-open'));
@@ -928,7 +897,6 @@ document.getElementById('modalSubmitBtn').addEventListener('click', async ()=>{
     return;
   }
   const newRow = {
-    id: 'm_' + Date.now(),
     year,
     description,
     da_num: document.getElementById('f_daNum').value.trim() || null,
@@ -954,7 +922,6 @@ document.getElementById('searchInput').addEventListener('input', (e)=>{ state.q 
 buildStatusChips();
 
 (async function init(){
-  await loadAttachmentsFromLocal();
   await loadRows();
   rebuildData();
   renderAll();
